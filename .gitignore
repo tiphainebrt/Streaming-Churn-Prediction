@@ -1,0 +1,4 @@
+data/
+*.parquet
+.DS_Store
+submission.csv
