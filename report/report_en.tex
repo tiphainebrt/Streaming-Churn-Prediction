@@ -1,0 +1,178 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[a4paper,top=1.6cm,bottom=1.6cm,left=1.9cm,right=1.9cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+\graphicspath{{figures_en/}}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlist{itemsep=1pt,topsep=2pt,leftmargin=1.2em}
+\titlespacing*{\section}{0pt}{6pt}{2pt}
+\titlespacing*{\subsection}{0pt}{3pt}{1pt}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\captionsetup{font=small,labelfont=bf,skip=3pt}
+\pagestyle{plain}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries Predicting Subscriber Churn on a Music Streaming Service}\\[3pt]
+\normalsize Team Groupython: Tiphaine Berthou, Noé Besson\\
+Kaggle competition \texttt{churn-prediction-26-27} \,·\, December 2026
+\end{center}
+
+\noindent\textbf{Summary.} We submitted the 95-feature pipeline from an AI coding agent's script, after rebuilding and validating it by hand. It scored a private balanced accuracy of \textbf{0.658}, ranking \textbf{16th of 48} teams. Our checked variant, which drops two calendar features and uses a learned decision threshold, scored \textbf{0.670} in private and would have ranked 3rd. This report explains the approach, what drove performance, and what we would do differently.
+
+\section{The problem}
+
+The data are raw event logs from a music streaming service, from 1 October to 20 November 2018. Each row is one action by one user (page visited, timestamp, session, plan type).
+\begin{itemize}
+  \item \textbf{Training:} 17.5 million events for 19,140 users; 4,271 of them cancel at some point.
+  \item \textbf{Test:} 3.7 million events for 2,903 users, all still subscribed on 20 November.
+  \item \textbf{Goal:} flag the test users who will cancel within the 10 days after 20 November.
+  \item \textbf{Metric:} balanced accuracy, $\mathrm{BA}=\tfrac12(\mathrm{TPR}+\mathrm{TNR})$. With about 5\% churners, predicting ``nobody churns'' scores 0.5.
+\end{itemize}
+
+Two observations from the exploration shaped the project. Churners are more active, not fading away, in the weeks before cancelling, so the usual ``inactive for $n$ days'' rule ranks them backwards (AUC 0.36). And every cancellation is preceded by one of four pages: \emph{Downgrade}, \emph{Settings}, \emph{Roll Advert} or \emph{Thumbs Down}.
+
+\section{How we got there}
+
+\subsection{Stage 1: two manual starts}
+Tiphaine and Noé began separately with simple models. Tiphaine's first random forest reached a validation AUC of 0.81, but only 0.57 on the public leaderboard. Our first framing labelled a user as a churner if they cancelled at any point, with features computed over the whole period. Local scores looked excellent (BA up to 0.86), but the labels leaked: a user who has cancelled stops producing events.
+
+The fix was to make each training row ask the same question as the test (Figure~\ref{fig:framing}). For a cutoff date $T$, features use only events before $T$, and the label is 1 if the user cancels in $[T, T{+}10\text{d})$. We took a snapshot every two days from 11 October to 10 November: 16 snapshots, 244,364 rows, and 4.5\% to 5.8\% churners depending on the date.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{fig1_framing.png}
+  \caption{Each training row is a (user, cutoff) pair. In validation, the model never sees a label window that ends after the validation date.}
+  \label{fig:framing}
+\end{figure}
+
+\subsection{Stage 2: the agent's pipeline, rebuilt by hand}
+We merged our work and ran a pipeline produced by an AI coding agent: a blend of gradient boosting and logistic regression on 95 features. It was clearly better than our notebooks on the public leaderboard. Rather than use it as a black box, we rebuilt it section by section in notebook V05, checked each choice with a single validation protocol, and reproduced its numbers exactly (AUC 0.773, BA 0.701). Almost all of the gain came from describing users better:
+\begin{enumerate}[label=\alph*.]
+  \item \textbf{Whole-history rates.} Counts over each user's full history, divided by the days observed before $T$, for 17 page types. This keeps a snapshot on 11 October (at most 10 days of history) and the test on 20 November (50 days) on the same scale. It raised AUC from 0.731 to 0.773.
+  \item \textbf{Risk per action.} For each trigger page and plan, the probability that the next action is \emph{Cancel}, estimated only on events before $T$. Summed over a user's history, it reaches a balanced accuracy of 0.661 on its own.
+  \item \textbf{Smoothed ratios.} Ratios such as Thumbs Down per song are noisy for light users. We shrink them toward the population average, as if each user had 50 extra events at that average.
+\end{enumerate}
+The model is deliberately cautious: trees of depth 3, learning rate 0.02 over 800 trees, at least 200 rows per leaf, and 80\% gradient boosting blended with 20\% logistic regression ($C=0.03$). Probabilities are not reweighted, so they stay calibrated (mean prediction 0.048 against 0.046 observed on validation, V07 notebook).
+
+\subsection{Stage 3: two untested choices}
+Two choices in the agent's pipeline had not been tested. In notebook V06 we tested both, with decision rules written down before looking at the results.
+\begin{itemize}
+  \item \textbf{Calendar features.} Days observed and tenure grow with the date: on the test they are about four times their October values. Rule: drop them if the cost is below 0.005 BA. They cost 0.004 (0.697 instead of 0.701) with unchanged AUC, so we dropped them: 93 features.
+  \item \textbf{The decision threshold.} The pipeline flags a fixed 40\% of test users. Rule: use the threshold learned on past snapshots unless the fixed share is clearly better. It was better on no validation date.
+\end{itemize}
+
+\begin{table}[h]
+  \centering
+  \caption{Rolling validation (average of 2, 6 and 10 November). Balanced accuracy on the same scores, with the stated decision rule.}
+  \label{tab:val}
+  \small
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    Model & Features & AUC & BA \\
+    \midrule
+    Nobody churns & -- & 0.500 & 0.500 \\
+    Gradient boosting, 7- and 14-day windows (first framing) & 14 & 0.731 & 0.673 \\
+    Agent pipeline, rebuilt (V05), top 40\% & 95 & 0.773 & 0.695 \\
+    Agent pipeline, rebuilt (V05), learned threshold & 95 & 0.773 & 0.701 \\
+    \textbf{V06, learned threshold (checked variant)} & \textbf{93} & \textbf{0.774} & \textbf{0.697} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Validation that mirrors the test}
+We scored three validation dates (2, 6 and 10 November). For each date, the model was trained only on snapshots whose 10-day label window had closed by then, and users were split into five fixed folds, so no user was scored by a model that had seen them. We wrote down each acceptance rule before running the experiment. The public leaderboard was too small to arbitrate: about 145 test users churn, so its score moves by 0.02--0.03 by chance alone.
+
+\section{Decision rule and submissions}
+
+On validation, the learned threshold (about 0.052 on 10 November) is slightly better than the fixed 40\% share, on each date. On the test, the same threshold flags 48.7\% of users instead of 40\%: test users are riskier, with 62\% on the paid plan against 50\% in training. The private score rises with the share flagged (0.634 at 30\%, 0.651 to 0.658 at 40\%, 0.670 at 49\%; Figure~\ref{fig:threshold}).
+
+\begin{table}[h]
+  \centering
+  \caption{Submissions that matter. Local BA is the rolling validation under the same rule. Public and private are Kaggle scores.}
+  \label{tab:sub}
+  \small
+  \resizebox{\linewidth}{!}{\begin{tabular}{@{}llrrrr@{}}
+    \toprule
+    Submission & Rule & Flagged & Local BA & Public & Private \\
+    \midrule
+    \textbf{Agent pipeline, rebuilt (V05), 95 features (submitted)} & \textbf{Top 40\%} & \textbf{40.0\%} & \textbf{0.695} & \textbf{0.711} & \textbf{0.658} \\
+    V06, 93 features (not submitted) & Learned threshold & 48.7\% & 0.697 & 0.699 & 0.670 \\
+    V07, 53 features & Top 40\% & 40.0\% & 0.695 & 0.703 & 0.651 \\
+    V07, 53 features & Learned share & 30.4\% & 0.704 & 0.696 & 0.634 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+We submitted the 95-feature top-40\% file because it had the best public score of our submissions (0.711). It scored 0.658 in private, ranking us 16th of 48. The 93-feature checked variant with the learned threshold scored 0.670 in private, which would have been 3rd. Its two differences from the submitted file are the two calendar features and the threshold, which we did not test separately on the leaderboard. The two files agree on 91\% of test users. Our own validation, with about 2,200 churner rows across three dates, preferred the checked variant on every date. We chose on the public leaderboard instead, where the gap was 0.012, which is within the noise of a test set with about 145 churners.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.9\linewidth]{fig2_simple.png}
+  \caption{Private balanced accuracy of the four files (public score in brackets). The axis starts at 0.62.}
+  \label{fig:threshold}
+\end{figure}
+
+\subsection{What the final model relies on}
+Table~\ref{tab:feat} ranks the ten features whose random shuffling lowers the AUC the most, for the 93-feature model. The measure is computed on training rows, so it is indicative only, and several features describe the same behaviour.
+
+\begin{table}[h]
+  \centering
+  \caption{Top 10 features of the checked model (permutation importance, AUC drop when shuffled).}
+  \label{tab:feat}
+  \small
+  \begin{tabular}{@{}llr@{}}
+    \toprule
+    Rank & Feature (code name) & AUC drop \\
+    \midrule
+    1 & Paid plan at cutoff (\texttt{paid\_now}) & 0.0157 \\
+    2 & Adverts per song, free plan (\texttt{ad\_per\_free\_s}) & 0.0095 \\
+    3 & Accumulated risk per action (\texttt{hz\_sum}) & 0.0086 \\
+    4 & Thumbs Down per song (\texttt{td\_per\_song\_s}) & 0.0065 \\
+    5 & Thumbs Up per song (\texttt{tu\_per\_song\_s}) & 0.0062 \\
+    6 & Thumbs Up share of events (\texttt{r\_Thumbs Up}) & 0.0062 \\
+    7 & Mean song length (\texttt{songlen\_mean}) & 0.0057 \\
+    8 & Time since last session gap (\texttt{gap\_last}) & 0.0041 \\
+    9 & Risk $\times$ Thumbs Down (\texttt{hz\_x\_td}) & 0.0038 \\
+    10 & Roll Advert per day, paid plan (\texttt{pd\_Roll Advert\_1}) & 0.0035 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{What did not help}
+\begin{itemize}
+  \item \textbf{Fewer features (V07).} We cut the model from 93 to 53 features by removing raw totals, near-duplicates and the short-window family. Validation was unchanged, but private scores fell to 0.651 at 40\% and 0.634 with a learned share.
+  \item \textbf{Other additions.} Song popularity, device, activity trends, session shape and alternative label horizons each added less than 0.002 AUC.
+\end{itemize}
+Each change that made the model smaller or ``safer'' cost a little in private. The gaps are around 0.01, close to the noise level, but they point the same way.
+
+\section{Conclusions}
+\begin{itemize}
+  \item \textbf{What worked:} a leakage-free time framing, whole-history rates per day, the risk-per-action feature, smoothed ratios, and a simple, well-regularised model.
+  \item \textbf{The agent's pipeline was strong.} Our rebuild reproduced it exactly. Our checks gained 0.012 in private, by dropping two calendar features and using the learned threshold.
+  \item \textbf{What decided the rank:} we chose the file with the best public score (0.711) over the checked variant with the best local validation (0.670 in private, 3rd place).
+  \item \textbf{Next time:} select the final submission on validation alone, and use the public score only as a sanity check.
+\end{itemize}
+
+\section{Limits}
+\begin{itemize}
+  \item \textbf{Small test set.} About 145 churners means differences below 0.01 are hard to interpret.
+  \item \textbf{Population shift.} The threshold flags 48.7\% of test users against 37--39\% in validation, so the result depends on how the test population differs from training.
+  \item \textbf{Quiet users.} Low-activity users churn at 1.8\% and the model catches only 17\% of their churners (BA 0.56), while highly active users are flagged heavily (65\%). This blind spot was identified in the V07 analysis and is not fixed by any of our changes.
+  \item \textbf{Few validation dates.} Only 2, 6 and 10 November have a full label window; they overlap, so they are not three independent checks.
+\end{itemize}
+
+\end{document}
